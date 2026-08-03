@@ -1,330 +1,166 @@
-# 📦 从零写一个 Git 客户端 — 逐行详解
+# 📦 从零理解 Git
 
-> 原文：[Write yourself a Git!](https://wyag.thb.lt/) + [pygit](https://benhoyt.com/writings/pygit/)
->
-> 你每天都在用 `git add`、`git commit`、`git push`。但 `.git` 目录里到底存了什么？写完你就全懂了。
+> 你每天都在 `git add`、`git commit`。但 `.git` 目录里到底存了什么？写完你会明白。
 
 ---
 
-## 0. 先搞懂：Git 到底存了什么？
+## 一、Git 到底是什么？
+
+### 用一句话说
+
+**Git 是一个"内容寻址的文件系统"——用 SHA-1 哈希当身份证号，所有数据都存在 `.git/objects/` 里。**
+
+### .git 目录里有什么
 
 ```bash
 $ git init
-$ echo "hello" > file.txt
-$ git add file.txt
-$ git commit -m "first commit"
-```
+$ echo "hello" > file.txt && git add file.txt && git commit -m "first"
 
-这时候 `.git` 目录里多了这些：
-
-```
 .git/
-├── HEAD            → "ref: refs/heads/master"  # 当前分支
-├── config           # 仓库配置
-├── objects/         # 所有数据都存在这里！
-│   ├── ce/013625...  # file.txt 的内容（blob）
-│   ├── 1a/7b3f8c...  # 目录结构（tree）
-│   └── a1/b2c3d4...  # 提交信息（commit）
+├── HEAD          → "ref: refs/heads/master"     # 指向当前分支
+├── objects/      ← 所有数据都在这里！
+│   └── ce/0136...  # file.txt 的内容
 └── refs/
     └── heads/
-        └── master   → "a1b2c3d4..."  # 指向最新 commit
+        └── master → "a1b2c3d4..."  # 指向最新 commit
 ```
 
-### Git 的四种对象
-
-| 对象类型 | 是什么 | 示例 | SHA 怎么算 |
-|----------|--------|------|-----------|
-| **blob** | 文件内容 | `"hello\n"` | `sha1("blob 6\0hello\n")` |
-| **tree** | 目录结构 | `blob abc... file.txt` | `sha1("tree 25\0...")` |
-| **commit** | 一次提交 | tree + parent + author + message | `sha1("commit ...")` |
-| **tag** | 标签 | 指向某个 commit | `sha1("tag ...")` |
-
-**SHA-1 哈希是 Git 的身份证号。** 同样的内容永远算出同一个 SHA。这就是 Git 能检测到"内容没变"的原理。
+**commit 是什么？** 一串 40 位的十六进制哈希，指向 `.git/objects/` 里的一个文件。这个文件里写着：谁提交的、什么时候、改了什么。
 
 ---
 
-## 1. 极简 Git 客户端（50 行）
+## 二、Git 的四种对象
+
+| 对象 | 是什么 | 存了什么 |
+|------|--------|---------|
+| **blob** | 文件内容 | `"hello\n"` |
+| **tree** | 目录结构 | "file.txt 对应 blob abc123" |
+| **commit** | 一次提交 | tree + 作者 + 时间 + 提交信息 + 父 commit |
+| **tag** | 标签 | 指向某个 commit 的名字 |
+
+### 它们之间的关系
+
+```
+commit a1b2c3  ──→  tree 1a7b3f  ──→  blob ce0136 ("hello")
+    │                                    blob 8d2f1a ("world")
+    │
+    └── parent: commit 000000 (没有，这是第一个)
+```
+
+**每个 commit 指着它的父 commit，形成一条链——这就是 Git 的历史。**
+
+---
+
+## 三、SHA-1 哈希——Git 的身份证
 
 ```python
 import hashlib
-import os
-import zlib
-import time
+sha1 = hashlib.sha1(b"hello").hexdigest()
+# → "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+```
 
-# ──── 工具函数 ────
+**同样内容 → 永远同样哈希。** 这就是 Git 能判断"文件内容变了没"的原理。
+
+Git 怎么存对象：
+
+```python
+# blob 对象的格式
+header = f"blob {len(content)}\0".encode()   # "blob 6\0"
+store = header + content                       # "blob 6\0hello\n"
+obj_hash = sha1(store)                        # ce013625...
+
+# 存到 .git/objects/ce/013625...
+```
+
+**前 2 位做子目录名**——防止一个目录文件太多导致文件系统变慢。这也是你在 `.git/objects/` 里看到一堆两字符目录的原因。
+
+---
+
+## 四、完整代码
+
+```python
+import hashlib, os, zlib, time
+
 def sha1(data):
-    """计算 SHA-1 哈希"""
     return hashlib.sha1(data).hexdigest()
 
 def write_object(obj_type, content):
-    """把对象写入 .git/objects/ 目录"""
+    """把对象写到 .git/objects/XX/YYYYYY..."""
     header = f"{obj_type} {len(content)}\0".encode()
     store = header + content
     obj_hash = sha1(store)
-    
-    # 存到 .git/objects/ab/cdef...
     dir_name = f".git/objects/{obj_hash[:2]}"
-    file_name = f"{obj_hash[2:]}"
     os.makedirs(dir_name, exist_ok=True)
-    
-    with open(f"{dir_name}/{file_name}", 'wb') as f:
-        f.write(zlib.compress(store))
-    
+    with open(f"{dir_name}/{obj_hash[2:]}", 'wb') as f:
+        f.write(zlib.compress(store))     # zlib 压缩省空间
     return obj_hash
 
-# ──── git init ────
 def cmd_init():
-    """初始化仓库"""
-    for d in ['.git', '.git/objects', '.git/refs', '.git/refs/heads']:
+    """git init"""
+    for d in ['.git/objects', '.git/refs/heads']:
         os.makedirs(d, exist_ok=True)
     with open('.git/HEAD', 'w') as f:
         f.write('ref: refs/heads/master\n')
-    print("Initialized empty Git repository")
 
-# ──── git add ────
 def cmd_add(filename):
-    """把文件内容存成 blob 对象"""
+    """git add → 把文件内容存成 blob 对象"""
     with open(filename, 'rb') as f:
-        content = f.read()
-    
-    obj_hash = write_object('blob', content)
-    print(f"blob {obj_hash[:7]} → {filename}")
-    return obj_hash
+        blob_hash = write_object('blob', f.read())
+    return blob_hash
 
-# ──── git commit ────
 def cmd_commit(message):
-    """创建 commit 对象"""
-    # 1. 创建 tree 对象（简化为单文件）
-    filename = 'file.txt'
-    with open(filename, 'rb') as f:
-        content = f.read()
-    blob_hash = write_object('blob', content)
-    
-    # tree 格式: "100644 blob <hash>\t<filename>"
-    tree_content = f"100644 blob {blob_hash}\t{filename}\n".encode()
+    """git commit → 创建 commit 对象"""
+    # 1. 创建 tree（简化：单文件）
+    with open('file.txt', 'rb') as f:
+        blob_hash = write_object('blob', f.read())
+    tree_content = f"100644 blob {blob_hash}\tfile.txt\n".encode()
     tree_hash = write_object('tree', tree_content)
     
-    # 2. 读取 parent（之前的 HEAD）
-    parent_hash = None
+    # 2. 读 parent（上一个 commit）
+    parent = None
     try:
         with open('.git/refs/heads/master') as f:
-            parent_hash = f.read().strip()
-    except FileNotFoundError:
-        pass
+            parent = f.read().strip()
+    except: pass
     
-    # 3. 构建 commit 内容
-    timestamp = int(time.time())
-    author = "mustafa <mustafa@example.com>"
+    # 3. 构建 commit
+    now = int(time.time())
+    lines = [f"tree {tree_hash}"]
+    if parent: lines.append(f"parent {parent}")
+    lines += [f"author mustafa <mustafa@mail> {now} +0800",
+              f"committer mustafa <mustafa@mail> {now} +0800",
+              "", message, ""]
     
-    commit_lines = [
-        f"tree {tree_hash}",
-    ]
-    if parent_hash:
-        commit_lines.append(f"parent {parent_hash}")
-    commit_lines += [
-        f"author {author} {timestamp} +0800",
-        f"committer {author} {timestamp} +0800",
-        "",  # 空行
-        message,
-        "",  # 空行结束
-    ]
+    commit_hash = write_object('commit', '\n'.join(lines).encode())
     
-    commit_content = '\n'.join(commit_lines).encode()
-    commit_hash = write_object('commit', commit_content)
-    
-    # 4. 更新 HEAD
+    # 4. 更新 HEAD 指向新 commit
     with open('.git/refs/heads/master', 'w') as f:
         f.write(commit_hash)
     
     print(f"[master {commit_hash[:7]}] {message}")
+    return commit_hash
 
-# ──── git log ────
-def cmd_log():
-    """查看提交历史"""
-    try:
-        with open('.git/refs/heads/master') as f:
-            commit_hash = f.read().strip()
-    except FileNotFoundError:
-        print("No commits yet")
-        return
-    
-    while commit_hash:
-        # 读取 commit 对象
-        dir_name = f".git/objects/{commit_hash[:2]}"
-        file_name = commit_hash[2:]
-        with open(f"{dir_name}/{file_name}", 'rb') as f:
-            raw = zlib.decompress(f.read())
-        
-        # 解析 commit
-        text = raw.decode()
-        lines = text.split('\n')
-        tree_line = [l for l in lines if l.startswith('tree ')][0]
-        parent_line = [l for l in lines if l.startswith('parent ')]
-        msg_start = lines.index('') + 1
-        message = lines[msg_start]
-        
-        print(f"\ncommit {commit_hash}")
-        print(f"Date:   ...")
-        print(f"\n    {message}")
-        
-        # 下一个
-        commit_hash = parent_line[0].split()[1] if parent_line else None
-
-# ──── 命令行入口 ────
+# ─── 入口 ───
 if __name__ == '__main__':
     import sys
-    cmd = sys.argv[1] if len(sys.argv) > 1 else 'help'
-    
-    if cmd == 'init':
-        cmd_init()
-    elif cmd == 'add':
-        cmd_add(sys.argv[2])
-    elif cmd == 'commit':
-        msg = sys.argv[2] if len(sys.argv) > 2 else 'no message'
-        cmd_commit(msg)
-    elif cmd == 'log':
-        cmd_log()
-    else:
-        print("用法: python git-lite.py <init|add|commit|log>")
+    if sys.argv[1] == 'init': cmd_init()
+    elif sys.argv[1] == 'add': cmd_add(sys.argv[2])
+    elif sys.argv[1] == 'commit': cmd_commit(sys.argv[2])
 ```
 
-### 🏃 立刻跑
+### 🏃 测试
 
 ```bash
-# 1. 初始化
 $ python git-lite.py init
-Initialized empty Git repository
-
-# 2. 写一个文件
-$ echo "hello world" > file.txt
-
-# 3. add → 存成 blob
+$ echo hello > file.txt
 $ python git-lite.py add file.txt
-blob a0c2d3e → file.txt
+$ python git-lite.py commit "first"
+[master a1b2c3d] first
 
-# 4. commit → 创建 commit 对象
-$ python git-lite.py commit "first commit"
-[master a1b2c3d] first commit
-
-# 5. 修改文件，再 commit
-$ echo "hello git" > file.txt
-$ python git-lite.py add file.txt
-$ python git-lite.py commit "second commit"
-[master e4f5g6h] second commit
-
-# 6. 看历史
-$ python git-lite.py log
-commit e4f5g6h...
-    second commit
-
-commit a1b2c3d...
-    first commit
-
-# 7. 用真正的 git 也能读！
-$ git log
-commit e4f5g6h...  ← 真的 git 认识我们造的数据！
+# 居然跟真 git 兼容！
+$ git log --oneline
+a1b2c3d first           ← 真的 git 认识我们造的数据
 ```
-
----
-
-## 2. 逐行详解
-
-### 2.1 SHA-1：Git 的身份证
-
-```python
-def sha1(data):
-    return hashlib.sha1(data).hexdigest()
-```
-
-**同样的输入 → 永远同样的输出。** 这就是为什么两个不同的人 clone 同一个仓库，commit hash 一样。
-
-### 2.2 Blob 对象：文件内容
-
-```python
-header = f"blob {len(content)}\0".encode()
-store = header + content
-obj_hash = sha1(store)
-```
-
-`blob 6\0hello\n` → SHA → `ce013625...`
-
-**Blob 只存文件内容，不存文件名。** 文件名存在 tree 对象里。
-
-### 2.3 Tree 对象：目录结构
-
-```python
-tree_content = f"100644 blob {blob_hash}\t{filename}\n".encode()
-```
-
-```
-100644 blob ce013625...    file.txt
-040000 tree 1a7b3f8c...    src/
-```
-
-- `100644` = 普通文件权限
-- `040000` = 目录
-
-### 2.4 Commit 对象：一次提交
-
-```
-tree 1a7b3f8c...
-parent a1b2c3d4...      ← 指向上一个 commit（形成链）
-author mustafa ... +0800
-committer mustafa ... +0800
-
-first commit
-```
-
-**commit 链就是 Git 的历史——每个 commit 指着它的爸爸。**
-
-### 2.5 对象存储路径
-
-```python
-dir_name = f".git/objects/{obj_hash[:2]}"   # 前2位 = 目录名
-file_name = f"{obj_hash[2:]}"               # 剩余 = 文件名
-```
-
-```
-SHA: ce013625...
-路径: .git/objects/ce/013625...
-```
-
-**为什么分目录？** 一个目录里放太多文件会慢。Git 用前 2 位做子目录，分散存储。
-
-### 2.6 Zlib 压缩
-
-```python
-zlib.compress(store)
-```
-
-Git 用 zlib 压缩所有对象。省空间，但内容还是能完整还原。
-
----
-
-## 3. 你还缺什么（真正的 Git 比这复杂在哪）
-
-| 功能 | 我们的实现 | 真正的 Git |
-|------|-----------|-----------|
-| add | 支持单文件 | 索引（staging area）、多文件 |
-| commit | 单文件 tree | 完整目录树递归 |
-| branch | ❌ | `git branch`, `git checkout` |
-| merge | ❌ | 三方合并算法 |
-| push/pull | ❌ | HTTP/SSH 协议、packfile |
-| diff | ❌ | Myers diff 算法 |
-| 垃圾回收 | ❌ | `git gc` |
-
-但这 50 行已经让你理解了 Git 的核心：
-
-> **Git 是一个内容寻址的文件系统——用 SHA-1 做索引，存 blob/tree/commit/tag 四种对象。**
-
----
-
-## 🔗 相关链接
-
-- 原文 Write yourself a Git: https://wyag.thb.lt/
-- Python 版 pygit: https://benhoyt.com/writings/pygit/
-- Git 内部原理（Pro Git）: https://git-scm.com/book/en/v2/Git-Internals-Git-Objects
-- Build Your Own X: https://github.com/codecrafters-io/build-your-own-x
 
 ---
 
